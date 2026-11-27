@@ -136,7 +136,8 @@ class TeBackend(GroupBackend):
         kind = self.config["kind"]
         if kind == "sdcpp":
             from dit_svc import te_sdcpp
-            clip = te_sdcpp.load_sdcpp_clip(self, torch, operation)
+            self.sdcpp_arch = te_sdcpp.validate_recipe_files(self.config)
+            raise te_sdcpp.sdcpp_load_not_ready()
         elif kind == "gguf":
             clip = self._load_gguf_clip(torch)
         else:
