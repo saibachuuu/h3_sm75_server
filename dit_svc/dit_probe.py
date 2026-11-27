@@ -152,8 +152,17 @@ def run_probe(runtime, request, operation=None):
             noise = rt.unpack(RandomNoise.execute(request["seed"]))[0]
             guider = rt.unpack(BasicGuider.execute(
                 runtime.model_shifted, positive))[0]
-            out = rt.unpack(SamplerCustomAdvanced.execute(
-                noise, guider, sampler_obj, sigmas, latent))[0]
+            try:
+                out = rt.unpack(SamplerCustomAdvanced.execute(
+                    noise, guider, sampler_obj, sigmas, latent))[0]
+            except torch.OutOfMemoryError as exc:
+                # 采样真实 OOM：不自动缩小规模、不卸载其它模型重试。
+                raise OperationError(
+                    "CUDA_OOM", "DiT 采样工作区不足: %s" % exc, 409, True,
+                    {"stage": "sample", "steps": request["steps"],
+                     "attention_mode": getattr(runtime, "attn", "none"),
+                     "hint": "未装 attention 优化时 sm75+bf16 会走 SDPA Math 路径"
+                             "吃满显存；先 POST /api/attention/install"}) from exc
             torch.cuda.synchronize(device)
             video = out["samples"].unbind()[0]
             if not _latent_finite(torch, video):
