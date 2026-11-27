@@ -290,6 +290,109 @@ class SdcppApplyTests(unittest.TestCase):
                 cond[:, 0], proj["sink_out"].expand(1, 4), atol=1e-5))
 
 
+def make_sdcpp_backend(tmp=None):
+    """配好 sdcpp recipe 的 backend（tiny 文件，真 header 结构）。"""
+    import os
+    import tempfile
+    import torch
+    from safetensors.torch import save_file
+    if tmp is None:
+        tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "te.safetensors")
+    proj = os.path.join(tmp, "proj.safetensors")
+    if not os.path.isfile(path):
+        td = {"model.language_model.layers.%d.self_attn.q_proj.weight" % i:
+              torch.zeros(32, 2560, dtype=torch.int8) for i in range(36)}
+        td["model.visual.patch_embed.weight"] = torch.zeros(8, 8)
+        save_file(td, path)
+    if not os.path.isfile(proj):
+        _synth_proj(proj)
+    runtime = Runtime(SimpleNamespace(attn="none"), None)
+    backend = TeBackend(runtime, runtime.weights.registry)
+    runtime.args = SimpleNamespace(
+        model_recipes={"te": {"kind": "sdcpp", "path": path, "proj": proj}})
+    assert backend.prepare()
+    return backend
+
+
+class SdcppStateTests(unittest.TestCase):
+    def test_is_sdcpp(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            self.assertTrue(be.is_sdcpp())
+            self.assertTrue(be.require_sdcpp_binary.__self__ is be)
+
+    def test_require_binary_missing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            with self.assertRaises(OperationError) as ctx:
+                be.require_sdcpp_binary()
+            self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
+
+    def test_require_binary_present(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            fake_bin = os.path.join(tmp, "sdcpp-te")
+            open(fake_bin, "wb").write(b"x")
+            be.config["options"] = {"sdcpp_bin": fake_bin}
+            self.assertEqual(be.require_sdcpp_binary(), fake_bin)
+
+    def test_inventory_absent_is_empty(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            inv = be.inventory()
+            self.assertEqual(inv["units"], {})
+            self.assertEqual(inv["uninspectable"], [])
+
+    def test_inventory_ram_reports_cpu(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            be.sdcpp_state = {"te.model": "ram", "te.proj": "ram"}
+            inv = be.inventory()
+            self.assertEqual(inv["units"]["te.model"]["device"], "cpu")
+            self.assertGreater(inv["units"]["te.model"]["cpu"], 0)
+            self.assertEqual(inv["units"]["te.model"]["cuda"], 0)
+
+    def test_move_needs_binary(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            with self.assertRaises(OperationError) as ctx:
+                be.move_to("cuda:0")
+            self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
+
+    def test_release_clears_state(self):
+        import tempfile
+        import torch
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            be.sdcpp_state = {"te.model": "ram", "te.proj": "ram"}
+            be.sdcpp_proj = {"dummy": torch.zeros(1)}
+            refs = be.release()
+            self.assertEqual(refs, [])
+            self.assertEqual(be.sdcpp_state["te.model"], "absent")
+            self.assertIsNone(be.sdcpp_proj)
+
+    def test_drop_caches_noop(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            be.drop_caches()  # 不抛
+
+    def test_encode_guards_binary(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            be = make_sdcpp_backend(tmp)
+            with self.assertRaises(OperationError) as ctx:
+                be._encode_tokens_impl("hi", [], "ref2va")
+            self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
+
+
 def main():
     suite = unittest.TestSuite([
         unittest.defaultTestLoader.loadTestsFromTestCase(SdcppKindTests),
@@ -297,6 +400,7 @@ def main():
         unittest.defaultTestLoader.loadTestsFromTestCase(SdcppGateTests),
         unittest.defaultTestLoader.loadTestsFromTestCase(SdcppHeaderTests),
         unittest.defaultTestLoader.loadTestsFromTestCase(SdcppApplyTests),
+        unittest.defaultTestLoader.loadTestsFromTestCase(SdcppStateTests),
     ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     print("RESULT %s" % ("passed" if result.wasSuccessful() else "failed"))

@@ -43,6 +43,24 @@ class TeBackend(GroupBackend):
         self._clip = None
         self._projected = False
         self.encoded = 0
+        # sdcpp 模式：torch 零 TE 权重。权重只活在 sdcpp 侧，torch 只记状态。
+        self.sdcpp_arch = None
+        self.sdcpp_proj = None
+        self.sdcpp_state = {UNIT_MODEL: "absent", UNIT_PROJ: "absent"}
+
+    def is_sdcpp(self):
+        return bool(self.config) and self.config.get("kind") == "sdcpp"
+
+    def require_sdcpp_binary(self):
+        """sdcpp 可执行文件（02c 契约）：options.sdcpp_bin。"""
+        from dit_svc.operations import OperationError
+        bin_path = (self.config.get("options") or {}).get("sdcpp_bin")
+        if not bin_path or not os.path.isfile(bin_path):
+            raise OperationError(
+                "TE_SDCPP_NOT_READY", "sdcpp 可执行文件还没就绪（02c 编译中）",
+                503, True,
+                {"hint": "options.sdcpp_bin 指向本机交叉编译的 sdcpp-te 二进制"})
+        return bin_path
 
     # ---------------------------------------------------------- 兼容属性
     @property
@@ -155,11 +173,17 @@ class TeBackend(GroupBackend):
         return self.obj.patcher.model if self.obj is not None else None
 
     def move_to(self, device):
+        if self.is_sdcpp():
+            from dit_svc.te_sdcpp_residency import SdcppResidency
+            SdcppResidency(self.runtime).move(self, device)
+            return
         if self.obj is None:
             raise RuntimeError("TE 未加载")
         self.runtime.te_residence.move(self, device)
 
     def drop_caches(self):
+        if self.is_sdcpp():
+            return  # sdcpp 侧无 torch 投影缓存（02c 在二进制侧管理）
         if self._projected and self.obj is not None:
             self.obj.clear_projection()
 
@@ -178,6 +202,14 @@ class TeBackend(GroupBackend):
             raise
 
     def release(self):
+        if self.is_sdcpp():
+            # torch 零权重：只清状态，不碰 comfy 登记。02c 在二进制侧确认释放。
+            self.sdcpp_state = {UNIT_MODEL: "absent", UNIT_PROJ: "absent"}
+            self.sdcpp_proj = None
+            self.obj = None
+            self._clip = None
+            self._projected = False
+            return []
         self.runtime.te_residence.unregister()
         refs = []
         model = self._clip_model()
@@ -198,6 +230,8 @@ class TeBackend(GroupBackend):
 
     def inventory(self):
         out = {"units": {}, "uninspectable": [], "storage_digest": []}
+        if self.is_sdcpp():
+            return self._sdcpp_inventory(out)
         model = self._clip_model()
         if model is None:
             return out
@@ -224,6 +258,25 @@ class TeBackend(GroupBackend):
         elif self.catalog is not None and UNIT_PROJ in self.catalog.units:
             out["units"][UNIT_PROJ] = {"device": "cpu", "cpu": 0, "cuda": 0}
         out["storage_digest"] = digest
+        return out
+
+    def _sdcpp_inventory(self, out):
+        """sdcpp 账本：无 torch storage walk，只报状态 + catalog 字节。"""
+        if all(v == "absent" for v in self.sdcpp_state.values()):
+            return out
+        for uid, state in self.sdcpp_state.items():
+            if state == "absent":
+                continue
+            try:
+                expected = self.catalog.units[uid].expected_bytes
+            except (AttributeError, KeyError):
+                expected = 0
+            if state == "cuda:0":
+                out["units"][uid] = {"device": "cuda:0", "cpu": 0,
+                                       "cuda": expected}
+            else:
+                out["units"][uid] = {"device": "cpu", "cpu": expected,
+                                       "cuda": 0}
         return out
 
     def _load_checkpoint_clip(self, torch):
@@ -447,6 +500,13 @@ class TeBackend(GroupBackend):
         return out, stats
 
     def _encode_tokens_impl(self, prompt, ref_items, mode):
+        if self.is_sdcpp():
+            self.require_sdcpp_binary()
+            from dit_svc.operations import OperationError as _OE
+            raise _OE(
+                "TE_SDCPP_NOT_READY", "sdcpp encode 走二进制（02c 接线中）",
+                503, True,
+                {"hint": "tap hidden 由 sdcpp-te 二进制产出，再经 apply_celeb_projection"})
         pc = self.obj
         if pc is None:
             raise RuntimeError("TE 未加载")
