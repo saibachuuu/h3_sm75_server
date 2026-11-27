@@ -148,6 +148,27 @@ class Runtime:
             return {"ok": True, "models": {}}
         return self.weights.snapshot()
 
+    def is_sdcpp_te(self):
+        """TE 是否 sdcpp GGUF 生态模式。"""
+        try:
+            backend = self.weights.backends.get("te")
+        except Exception:
+            return False
+        config = getattr(backend, "config", None) if backend is not None else None
+        return bool(config) and config.get("kind") == "sdcpp"
+
+    def require_flash(self):
+        """sdcpp 模式下 dit 推理必须先装 flash。"""
+        from dit_svc.operations import OperationError
+        if self.is_sdcpp_te() and getattr(self, "attn", "none") != "flash":
+            raise OperationError(
+                "ATTN_NOT_INSTALLED", "sdcpp 模式必须先手动安装 flash 才能推理",
+                409, False,
+                {"attn": getattr(self, "attn", "none"),
+                 "suggested": {"action": "install",
+                                 "method": "POST /api/attention/install",
+                                 "mode": "flash"}})
+
     def capabilities(self):
         models = self.weights_snapshot()["models"]
         needs = {"encode": ("te",), "te_probe": ("te",), "sample": ("dit",),
@@ -158,9 +179,16 @@ class Runtime:
         for name, required in needs.items():
             if name == "dit_probe":
                 missing = self.dit_probe_missing(models)
+                if self.is_sdcpp_te() and getattr(self, "attn", "none") != "flash":
+                    missing = list(missing) + ["attention:flash"]
                 result[name] = {
                     "ready": self.env_ready and self.device_healthy and not missing,
                     "missing": missing}
+                continue
+            if name in ("sample", "video_from_cond") and self.is_sdcpp_te() \
+                    and getattr(self, "attn", "none") != "flash":
+                result[name] = {"ready": False,
+                                "missing": ["attention:flash"]}
                 continue
             missing = []
             for model in required:
@@ -217,6 +245,9 @@ class Runtime:
             for model in ("vae.video", "vae.audio"):
                 if models[model]["state"] not in ("ram", "vram"):
                     issues.append((model, models[model]["state"]))
+        if self.is_sdcpp_te() and job.kind != "vae_probe" \
+                and getattr(self, "attn", "none") != "flash":
+            self.require_flash()
         if issues:
             raise OperationError(
                 "MISSING_UNITS", "任务所需权重尚未就绪", 409, False,
@@ -238,7 +269,7 @@ class Runtime:
             self.weights.preflight_encode(None)
         if kind == "infer.dit_probe":
             # body-only probe：token refiner 允许缺席（不触发 refiner 分支），
-            # 其余 unit 必须在显存。
+            # 其余 unit 必须在显存。sdcpp 模式额外要求 flash 已手动安装。
             missing = self.dit_probe_missing()
             if missing:
                 raise OperationError(
@@ -246,6 +277,7 @@ class Runtime:
                     409, False,
                     {"missing": missing,
                      "hint": "POST /api/weights/dit/ram2vram {\"mode\":\"all\"}"})
+            self.require_flash()
         if kind == "attn.install":
             # 便宜检查（持锁）：DiT 采样外壳必须就绪；安装本体在 worker 里执行。
             if self.unet is None or self.model_shifted is None:
@@ -1088,6 +1120,8 @@ class Runtime:
             "encode_s": enc_stats.get("encode_s"),
             "total_s": round(total_s, 3),
             "audit": audit,
+            "te_engine": ((getattr(getattr(self, "te", None), "config", None) or {}).get("kind")),
+            "attn": getattr(self, "attn", "none"),
         }
         print("[encode] %d tokens | %d 图 | mode=%s | encode=%.2fs total=%.2fs"
               % (stats["n_tokens"], len(qwen_sizes), mode,

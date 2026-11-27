@@ -29,7 +29,7 @@ MODEL_ID = "te"
 UNIT_MODEL = "te.model"
 UNIT_PROJ = "te.proj"
 ADAPTER_VERSION = "te-comfy-v0"
-VALID_KINDS = ("4b", "gguf", "checkpoint")
+VALID_KINDS = ("4b", "gguf", "checkpoint", "sdcpp")
 
 
 class TeBackend(GroupBackend):
@@ -76,13 +76,20 @@ class TeBackend(GroupBackend):
     def validate_config(self, cfg):
         if cfg["kind"] == "gguf" and not cfg["path"].lower().endswith(".gguf"):
             raise ValueError("te.kind=gguf 需要 .gguf 主权重")
+        if cfg["kind"] == "sdcpp":
+            lower = cfg["path"].lower()
+            if not (lower.endswith(".gguf") or lower.endswith(".safetensors")):
+                raise ValueError("te.kind=sdcpp 需要 .gguf 或 .safetensors 主权重（GGUF/convrot 都吃）")
+            if not cfg.get("proj"):
+                raise ValueError("te.kind=sdcpp 需要 proj（celeb-mlp 投影文件）")
         return cfg
 
     def build_units(self, cfg):
+        factory = "te-sdcpp-v1" if cfg.get("kind") == "sdcpp" else "te-comfy-v1"
         units = [W.UnitInfo(
             id=UNIT_MODEL, checkpoint_keys=(),
             expected_bytes=os.path.getsize(cfg["path"]),
-            groups=(MODEL_ID,), factory="te-comfy-v1",
+            groups=(MODEL_ID,), factory=factory,
             capabilities={"encode": True, "text_only": False})]
         if cfg.get("proj"):
             proj_path = cfg["proj"]
@@ -127,13 +134,16 @@ class TeBackend(GroupBackend):
         import torch
 
         kind = self.config["kind"]
-        if kind == "gguf":
+        if kind == "sdcpp":
+            from dit_svc import te_sdcpp
+            clip = te_sdcpp.load_sdcpp_clip(self, torch, operation)
+        elif kind == "gguf":
             clip = self._load_gguf_clip(torch)
         else:
             clip = self._load_checkpoint_clip(torch)
         pc = clip
         self._projected = False
-        if kind != "gguf" and self.config.get("proj"):
+        if self.config.get("proj"):
             pc = self._wrap_projected(clip)
             self._projected = True
         self._clip = clip

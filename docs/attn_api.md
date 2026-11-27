@@ -11,13 +11,19 @@ GET  /api/attention             当前档位 + veda 工况快照
 ## 1. 请求
 
 ```json
-{"mode": "int8|sdpa|sage|w8a8|veda|none",
+{"mode": "int8|sdpa|sage|w8a8|veda|flash|none",
  "veda": { "keep_tiles": 32, "ref_keep_tiles": -1, "keep_ratio": 0.0,
            "dense_layers": "0,1,47-49", "dense_steps": "3",
            "tile_precision": "fp32", "chunk_share": 16,
            "warmup": "probe", "debug": false },
  "request_id": "attn-1"}
 ```
+
+- `mode=flash` 只在 sdcpp 模式（`te.kind=sdcpp`）下可用，对应 sdcpp 的
+  `flash_attn_enabled`（`ggml_ext_attention_ext`）；sdcpp 模式下其它档
+  （int8/sdpa/sage/w8a8/veda）一律 409。反过来 comfy 模式请求 flash 也 409。
+- sdcpp 模式下 dit 推理（`infer.dit_probe`、video 任务）必须先装 flash，
+  否则 409 `ATTN_NOT_INSTALLED`；`encode/te_probe/vae_probe` 不查。
 
 | 字段 | 说明 |
 |---|---|

@@ -515,7 +515,7 @@ def validate_te_probe_request(payload):
 
 # ------------------------------------------------------------------ attn.install
 
-ATTN_MODES = ("int8", "sdpa", "sage", "w8a8", "veda", "none")
+ATTN_MODES = ("int8", "sdpa", "sage", "w8a8", "veda", "flash", "none")
 ATTN_VEDA_WARMUP = ("off", "probe", "tier1", "tier2", "tier3")
 
 _VEDA_LIST_ITEM_RE = re.compile(r"^\d+(-\d+)?$")

@@ -142,7 +142,7 @@ class _Patches:
 
 class ValidationTests(unittest.TestCase):
     def test_modes_and_defaults(self):
-        for mode in ("int8", "sdpa", "sage", "w8a8", "none"):
+        for mode in ("int8", "sdpa", "sage", "w8a8", "flash", "none"):
             req = AV.validate_attn_install_request({"mode": mode})
             self.assertEqual(req["mode"], mode)
             self.assertEqual(req["veda"]["warmup"], "probe")
@@ -158,7 +158,14 @@ class ValidationTests(unittest.TestCase):
 
     def test_bad_mode_rejected(self):
         with self.assertRaises(AV.ApiError):
-            AV.validate_attn_install_request({"mode": "flash"})
+            AV.validate_attn_install_request({"mode": "fp8"})
+
+    def test_flash_accepted_without_veda_params(self):
+        req = AV.validate_attn_install_request({"mode": "flash"})
+        self.assertEqual(req["mode"], "flash")
+        with self.assertRaises(AV.ApiError):
+            AV.validate_attn_install_request(
+                {"mode": "flash", "veda": {"keep_tiles": 32}})
 
     def test_veda_params_only_with_veda_mode(self):
         with self.assertRaises(AV.ApiError):
@@ -322,6 +329,34 @@ class InstallTests(unittest.TestCase):
                          self._topts(self.runtime.unet))
         self.assertEqual(self.runtime.attention.optimized_attention,
                          "installed_sdpa")
+
+    def test_flash_requires_sdcpp_te(self):
+        with self.assertRaises(OperationError) as ctx:
+            attn_service.install(self.runtime, {"mode": "flash", "veda": {}})
+        self.assertEqual(ctx.exception.code, "ATTN_NOT_SUPPORTED")
+        self.assertEqual(self.runtime.attn, "none")
+
+    def test_sdcpp_flash_install_and_none(self):
+        self.runtime.weights.backends["te"] = SimpleNamespace(
+            config={"kind": "sdcpp"})
+        result = attn_service.install(self.runtime, {"mode": "flash", "veda": {}})
+        self.assertEqual(result["mode"], "flash")
+        self.assertEqual(self.runtime.attn, "flash")
+        self.assertIsNone(self.runtime.attn_override)
+        # comfy 侧没被碰：还是 factory 原引用
+        self.assertEqual(self.runtime.attention.optimized_attention, "orig_attn_fn")
+        result = attn_service.install(self.runtime, {"mode": "none", "veda": {}})
+        self.assertEqual(result["mode"], "none")
+        self.assertEqual(self.runtime.attn, "none")
+
+    def test_sdcpp_rejects_non_flash_modes(self):
+        self.runtime.weights.backends["te"] = SimpleNamespace(
+            config={"kind": "sdcpp"})
+        for mode in ("sage", "w8a8", "veda", "int8", "sdpa"):
+            with self.assertRaises(OperationError) as ctx:
+                attn_service.install(self.runtime, {"mode": mode, "veda": {}})
+            self.assertEqual(ctx.exception.code, "ATTN_NOT_SUPPORTED")
+        self.assertEqual(self.runtime.attn, "none")
 
 
 class AdmissionTests(unittest.TestCase):

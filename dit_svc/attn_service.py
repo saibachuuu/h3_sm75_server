@@ -25,6 +25,30 @@ from dit_svc.operations import OperationError, json_or_marker
 from dit_svc.veda_star7 import CALLBACK_KEY
 
 DENSE_MODES = ("int8", "sdpa", "sage", "w8a8")
+SDCPP_MODES = ("flash",)
+
+
+def _is_sdcpp_te(runtime):
+    """TE recipe 是否 sdcpp（GGUF 生态模式）。"""
+    try:
+        backend = runtime.weights.backends.get("te")
+    except Exception:
+        return False
+    config = getattr(backend, "config", None) if backend is not None else None
+    return bool(config) and config.get("kind") == "sdcpp"
+
+
+def _install_flash(runtime, operation=None):
+    """sdcpp flash：只翻开关，不碰 comfy override。
+
+    sdcpp 侧对应 runner_ctx.flash_attn_enabled=true
+    （ggml_ext_attention_ext 的 flash_attn 分支）；mask/shape 不支持时
+    sdcpp 内部回退 math 路径（不报错，探针 peak 会变大）。
+    """
+    print("[attention] flash installed (sdcpp ggml_ext_attention_ext)", flush=True)
+    return {"mode": "flash",
+            "implementation": "sdcpp-flash (ggml_ext_attention_ext)",
+            "override": None, "veda_patch": None}
 
 
 # ------------------------------------------------------------------ factory
@@ -212,6 +236,8 @@ def _install_dense(runtime, mode, operation=None):
 def _apply_mode(runtime, mode, veda, operation=None):
     if mode == "veda":
         return _install_veda(runtime, veda, operation)
+    if mode == "flash":
+        return _install_flash(runtime, operation)
     return _install_dense(runtime, mode, operation)
 
 
@@ -255,6 +281,20 @@ def install(runtime, request, operation=None):
     if mode == "veda":
         # 提前读 recipe（无副作用）：配置缺失时连卸载都不发生，原档原样保留。
         _veda_bundle_path(runtime)
+    if _is_sdcpp_te(runtime) and mode not in ("flash", "none"):
+        raise OperationError(
+            "ATTN_NOT_SUPPORTED",
+            "sdcpp 模式只支持 flash/none（当前实现只有 flash 可用）",
+            409, False,
+            {"requested_mode": mode, "te_engine": "sdcpp",
+             "hint": "POST /api/attention/install {\"mode\":\"flash\"}"})
+    if mode == "flash" and not _is_sdcpp_te(runtime):
+        raise OperationError(
+            "ATTN_NOT_SUPPORTED",
+            "flash 档只在 sdcpp 模式（te.kind=sdcpp）下可用",
+            409, False,
+            {"requested_mode": mode,
+             "hint": "切 sdcpp recipe 或改用 int8/sdpa/sage/w8a8/veda"})
 
     _ensure_factory(runtime)
     previous = dict(getattr(runtime, "_attn_installed_request", None)

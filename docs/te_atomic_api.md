@@ -14,6 +14,21 @@ python h3_dit_server.py --te-4b D:\qwen3vl_4b_minimax_h3_int8_convrot.safetensor
 python h3_dit_server.py --te-gguf D:\qwen3vl_32b_minimax_h3_q2_k.gguf
 ```
 
+sdcpp GGUF 生态模式（defaults recipe，TE 走 sdcpp 不走 comfy）：
+
+```json
+{"models": {"te": {
+  "path": "D:\\qwen3vl_4b_convrot.safetensors",
+  "kind": "sdcpp",
+  "proj": "D:\\mmh3-4b-ClipProj-celeb-mlp.safetensors",
+  "options": {"tap": 24, "vision": true}
+}}}
+```
+
+sdcpp 模式要求 proj 必填（celeb-mlp 投影文件），path 接受 `.gguf` 或
+`.safetensors`（convrot）。此模式下 dit 推理必须先手动安装 flash
+（`POST /api/attention/install {"mode":"flash"}`），见 `attn_api.md`。
+
 加载成功后 `/api/status` 的 `ready` 为 `true`。
 
 ## 二、端点

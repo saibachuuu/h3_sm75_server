@@ -117,6 +117,12 @@ def run_job(job, ctx):
         save_file(tosave, cond_path)
     else:
         from dit_svc import cond_client
+        if runtime.is_sdcpp_te():
+            from dit_svc.operations import OperationError
+            raise OperationError(
+                "COND_REMOTE_DISABLED", "sdcpp 模式禁用远程 cond，必须走本地 sdcpp encode",
+                409, False,
+                {"hint": "先 disk2ram+ram2vram te(model+proj)，再直接提交任务"})
         cond_bytes, cstats = cond_client.fetch(ctx["cond_url"], {
             "prompt": params["prompt"],
             "image_b64s": params.get("image_b64s") or [params["image_b64"]],
