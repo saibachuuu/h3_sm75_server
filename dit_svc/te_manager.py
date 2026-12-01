@@ -1,22 +1,13 @@
-"""TE（文本编码器）后端：整组 unit + encode 原语。
+"""TE 整组权重与 resident encode：Comfy 或 sdcpp，显式搬运，不自动换入。
 
-TE 默认是整组模型：``te.model`` 是 ComfyUI CLIP 实例（Qwen3-VL +
-tokenizer/视觉塔），``te.proj`` 是 ClipProj 投影。Comfy 的 ``load_clip`` /
-``load_text_encoder_state_dicts`` 一次构造整组，因此：
-
-* disk2ram 只允许整组（te.model + te.proj 同进同出），拒绝幽灵组合；
-* 物理账走 ``weights.storage_inventory``：量化包装展开、按 storage 去重；
-* ClipProj 的 GPU 缓存（``_proj`` 的 ``_gpu`` 副本）计入 te.proj 的 CUDA
-  驻留，purge 前必须先 vram2ram 清掉；
-* encode 是 resident 推理：TE 及其独立投影计算副本必须已在 vram，
-  GPU 投影/MLP/sink 在 ram2vram 准备，推理不再创建权重副本；编码后
-  重新测量设备，被内部流程改变时 fail-closed。
+te.model 与 te.proj 必须一起选择。Comfy CPU 构造权重；sdcpp 只构造
+catalog，模型与投影的 CUDA 计算权重都在 ram2vram 准备。编码不分配
+或移动权重，执行结束后审计驻留与存储归属。
 
 本模块不 import torch/Comfy：只有真正执行动作时才惰性导入。
 """
 import contextlib
 import base64
-import json
 import os
 import sys
 import time
@@ -24,6 +15,8 @@ import time
 from dit_svc import weights as W
 from dit_svc.group_weights import GroupBackend, suggestions
 from dit_svc.operations import OperationError
+from dit_svc import te_sdcpp
+from dit_svc.te_sdcpp_residency import SdcppResidency
 
 MODEL_ID = "te"
 UNIT_MODEL = "te.model"
@@ -43,24 +36,12 @@ class TeBackend(GroupBackend):
         self._clip = None
         self._projected = False
         self.encoded = 0
-        # sdcpp 模式：torch 零 TE 权重。权重只活在 sdcpp 侧，torch 只记状态。
-        self.sdcpp_arch = None
+        self._sdcpp_residence = SdcppResidency(runtime)
+        self.sdcpp_tap = None
         self.sdcpp_proj = None
-        self.sdcpp_state = {UNIT_MODEL: "absent", UNIT_PROJ: "absent"}
 
     def is_sdcpp(self):
         return bool(self.config) and self.config.get("kind") == "sdcpp"
-
-    def require_sdcpp_binary(self):
-        """sdcpp 可执行文件（02c 契约）：options.sdcpp_bin。"""
-        from dit_svc.operations import OperationError
-        bin_path = (self.config.get("options") or {}).get("sdcpp_bin")
-        if not bin_path or not os.path.isfile(bin_path):
-            raise OperationError(
-                "TE_SDCPP_NOT_READY", "sdcpp 可执行文件还没就绪（02c 编译中）",
-                503, True,
-                {"hint": "options.sdcpp_bin 指向本机交叉编译的 sdcpp-te 二进制"})
-        return bin_path
 
     # ---------------------------------------------------------- 兼容属性
     @property
@@ -149,14 +130,24 @@ class TeBackend(GroupBackend):
 
     # ---------------------------------------------------------- 构造/搬运
     def construct_cpu(self, operation=None):
-        import torch
-
         kind = self.config["kind"]
         if kind == "sdcpp":
-            from dit_svc import te_sdcpp
-            self.sdcpp_arch = te_sdcpp.validate_recipe_files(self.config)
-            raise te_sdcpp.sdcpp_load_not_ready()
-        elif kind == "gguf":
+            tap = te_sdcpp.validate_recipe_files(self.config)
+            session = te_sdcpp.SdcppSession(self.config, tap)
+            try:
+                if session.inspect() != (0, 0):
+                    raise OperationError("INTERNAL_STATE", "sdcpp catalog 持有 CUDA 权重",
+                                         500, False)
+            except BaseException:
+                session.close()
+                raise
+            self.sdcpp_tap = tap
+            self.obj = session
+            return
+
+        import torch
+
+        if kind == "gguf":
             clip = self._load_gguf_clip(torch)
         else:
             clip = self._load_checkpoint_clip(torch)
@@ -174,8 +165,7 @@ class TeBackend(GroupBackend):
 
     def move_to(self, device):
         if self.is_sdcpp():
-            from dit_svc.te_sdcpp_residency import SdcppResidency
-            SdcppResidency(self.runtime).move(self, device)
+            self._sdcpp_residence.move(self, device)
             return
         if self.obj is None:
             raise RuntimeError("TE 未加载")
@@ -183,33 +173,67 @@ class TeBackend(GroupBackend):
 
     def drop_caches(self):
         if self.is_sdcpp():
-            return  # sdcpp 侧无 torch 投影缓存（02c 在二进制侧管理）
+            return  # Native offload already drops its separate projection.
         if self._projected and self.obj is not None:
             self.obj.clear_projection()
+
+    def _disk2ram(self, units, operation=None):
+        try:
+            return super()._disk2ram(units, operation)
+        except Exception:
+            if self.is_sdcpp() and self.obj is None:
+                # A failed catalog open publishes no resources and may be retried.
+                with self.registry.locked():
+                    for unit in units:
+                        self.registry.set_unit_absent(MODEL_ID, unit)
+            raise
 
     def _ram2vram(self, units, operation=None):
         try:
             return super()._ram2vram(units, operation)
         except OperationError as exc:
+            native_error = self._native_move_error(exc)
+            error = native_error or exc
             # An atomic projection-cache failure can leave a valid GPU TE + CPU
             # projection. Report that partial state and allow explicit retry/offload.
             try:
                 self._refresh()
-                exc.details = dict(exc.details or {})
-                exc.details["actual"] = self._safe_state()
+                error.details = dict(error.details or {})
+                error.details["actual"] = self._safe_state()
             except Exception:
                 pass  # mixed/uninspectable weights remain error, not ghost resident
+            if native_error is not None:
+                raise native_error from None
+            raise
+
+    def _native_move_error(self, exc):
+        if (self.is_sdcpp() and exc.code == "MOVE_FAILED"
+                and isinstance(exc.__cause__, OperationError)):
+            return exc.__cause__
+        return None
+
+    def _vram2ram(self, units, operation=None):
+        try:
+            return super()._vram2ram(units, operation)
+        except OperationError as exc:
+            native_error = self._native_move_error(exc)
+            if native_error is not None:
+                native_error.details = {**(native_error.details or {}), "actual": self._safe_state()}
+                raise native_error from None
             raise
 
     def release(self):
         if self.is_sdcpp():
-            # torch 零权重：只清状态，不碰 comfy 登记。02c 在二进制侧确认释放。
-            self.sdcpp_state = {UNIT_MODEL: "absent", UNIT_PROJ: "absent"}
-            self.sdcpp_proj = None
+            if self.obj is None:
+                return []
+            refs = [self._release_ref(self.obj)]
+            if self.sdcpp_proj is not None or self.obj.inspect() != (0, 0):
+                raise OperationError("TRANSITION_CONFLICT", "sdcpp TE 仍在 CUDA，先 vram2ram",
+                                     409, False)
+            self.obj.close()
             self.obj = None
-            self._clip = None
-            self._projected = False
-            return []
+            self.sdcpp_tap = None
+            return refs
         self.runtime.te_residence.unregister()
         refs = []
         model = self._clip_model()
@@ -229,9 +253,10 @@ class TeBackend(GroupBackend):
         return refs
 
     def inventory(self):
-        out = {"units": {}, "uninspectable": [], "storage_digest": []}
         if self.is_sdcpp():
-            return self._sdcpp_inventory(out)
+            with self._lock:
+                return self._sdcpp_residence.inventory(self)
+        out = {"units": {}, "uninspectable": [], "storage_digest": []}
         model = self._clip_model()
         if model is None:
             return out
@@ -260,24 +285,9 @@ class TeBackend(GroupBackend):
         out["storage_digest"] = digest
         return out
 
-    def _sdcpp_inventory(self, out):
-        """sdcpp 账本：无 torch storage walk，只报状态 + catalog 字节。"""
-        if all(v == "absent" for v in self.sdcpp_state.values()):
-            return out
-        for uid, state in self.sdcpp_state.items():
-            if state == "absent":
-                continue
-            try:
-                expected = self.catalog.units[uid].expected_bytes
-            except (AttributeError, KeyError):
-                expected = 0
-            if state == "cuda:0":
-                out["units"][uid] = {"device": "cuda:0", "cpu": 0,
-                                       "cuda": expected}
-            else:
-                out["units"][uid] = {"device": "cpu", "cpu": expected,
-                                       "cuda": 0}
-        return out
+    def _cuda_bytes(self, torch):
+        native = self.obj.inspect()[0] if self.is_sdcpp() and self.obj is not None else 0
+        return super()._cuda_bytes(torch) + native
 
     def _load_checkpoint_clip(self, torch):
         import comfy.sd
@@ -398,6 +408,8 @@ class TeBackend(GroupBackend):
     def run_encode(self, request, operation=None):
         with self._lock:
             self.preflight_encode(request)
+            if self.is_sdcpp():
+                self._sdcpp_residence.require(self)
             import torch
             t_all = time.perf_counter()
             self._stage("TE 预处理参考图（CPU）", operation)
@@ -445,8 +457,11 @@ class TeBackend(GroupBackend):
         import numpy as np
         import torch
         from PIL import Image
-        import comfy.utils as cu
         from common.protocol import target_frame_size
+
+        sdcpp = self.is_sdcpp()
+        if not sdcpp:
+            import comfy.utils as cu
 
         imgs = []
         for value in image_b64s:
@@ -461,14 +476,18 @@ class TeBackend(GroupBackend):
         qwen_sizes = []
         ref_items = []
         for raw in imgs:
-            img = Image.open(io.BytesIO(raw)).convert("RGB")
-            arr = np.asarray(img).astype(np.float32) / 255.0
-            frame = torch.from_numpy(arr).unsqueeze(0)
-            rh, rw = int(frame.shape[1]), int(frame.shape[2])
+            with Image.open(io.BytesIO(raw)) as source:
+                img = source.convert("RGB")
+            rw, rh = img.size
             tw, th = target_frame_size(mode, rw, rh, width, height, ref_image_size)
-            samples = frame[..., :3].movedim(-1, 1)
-            samples = cu.common_upscale(samples, tw, th, "lanczos", "disabled")
-            rz = samples.movedim(1, -1)
+            if sdcpp and (rw, rh) != (tw, th):
+                img = img.resize((tw, th), Image.Resampling.LANCZOS)
+            arr = np.asarray(img, dtype=np.float32)
+            arr /= 255.0
+            rz = torch.from_numpy(arr).unsqueeze(0)
+            if not sdcpp:
+                samples = cu.common_upscale(rz.movedim(-1, 1), tw, th, "lanczos", "disabled")
+                rz = samples.movedim(1, -1)
             qwen_sizes.append([int(rz.shape[1]), int(rz.shape[2])])
             ref_items.append({"type": "image", "data": rz})
         return imgs, ref_items, qwen_sizes
@@ -479,9 +498,12 @@ class TeBackend(GroupBackend):
         import torch
         with self._lock:
             self.preflight_encode()
-            with self.runtime.te_residence.inference(self, operation) as proof:
+            sdcpp = self.is_sdcpp()
+            residence = self._sdcpp_residence if sdcpp else self.runtime.te_residence
+            with residence.inference(self, operation) as proof:
                 def encode(prompt, refs, mode):
-                    self.preflight_encode()
+                    if not sdcpp:
+                        self.preflight_encode()
                     try:
                         with torch.no_grad():
                             return self._encode_tokens_impl(prompt, refs, mode)
@@ -501,12 +523,7 @@ class TeBackend(GroupBackend):
 
     def _encode_tokens_impl(self, prompt, ref_items, mode):
         if self.is_sdcpp():
-            self.require_sdcpp_binary()
-            from dit_svc.operations import OperationError as _OE
-            raise _OE(
-                "TE_SDCPP_NOT_READY", "sdcpp encode 走二进制（02c 接线中）",
-                503, True,
-                {"hint": "tap hidden 由 sdcpp-te 二进制产出，再经 apply_celeb_projection"})
+            return self._encode_sdcpp(prompt, ref_items, mode)
         pc = self.obj
         if pc is None:
             raise RuntimeError("TE 未加载")
@@ -541,6 +558,32 @@ class TeBackend(GroupBackend):
                  "tokenize_s": round(tokenize_s, 3),
                  "encode_s": round(encode_s, 3),
                  "mode": mode}
+        return out, stats
+
+    def _encode_sdcpp(self, prompt, ref_items, mode):
+        import torch
+
+        prompt = (prompt or "").strip()
+        if not prompt:
+            raise OperationError("INVALID_REQUEST", "prompt 不能为空", 400, False)
+        start = time.perf_counter()
+        hidden, tags, tokenize_s = self.obj.encode(prompt, ref_items)
+        n_tokens = hidden.shape[1] if hidden.ndim == 3 else 0
+        if (not n_tokens or tuple(hidden.shape) != (1, n_tokens, te_sdcpp.ENCODER_WIDTH)
+                or tuple(tags.shape) != (1, n_tokens)):
+            raise OperationError("INCOMPATIBLE_COND", "sdcpp hidden/tags 形状不匹配", 422, False)
+        projection = self.sdcpp_proj
+        tensor = te_sdcpp.apply_celeb_projection(hidden, projection["proj"], projection["mlp"])
+        tensor = tensor.detach().cpu().contiguous()
+        if tuple(tensor.shape) != (1, n_tokens, te_sdcpp.COND_WIDTH):
+            raise OperationError("INCOMPATIBLE_COND", "sdcpp cond 形状无效", 422, False)
+        lo, hi = torch.aminmax(tensor)
+        if not (torch.isfinite(lo) & torch.isfinite(hi)):
+            raise OperationError("NONFINITE_COND", "TE 条件输出包含 NaN/Inf", 422, False)
+        out = {"cond": tensor, "minimax_token_tags": tags.detach().view(-1).long()}
+        stats = {"n_tokens": n_tokens, "cond_shape": list(tensor.shape), "mode": mode,
+                 "tokenize_s": round(tokenize_s, 3),
+                 "encode_s": round(max(0.0, time.perf_counter() - start - tokenize_s), 3)}
         return out, stats
 
     def _save_cond(self, out, request, stats):

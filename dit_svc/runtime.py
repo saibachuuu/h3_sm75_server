@@ -1069,7 +1069,11 @@ class Runtime:
         state = self._te_public_state()
         state["weights"] = self.te.state()
         pc = self._te_model()
-        if pc is not None:
+        if state["weights"]["kind"] == "sdcpp":
+            units = state["weights"].get("units", ())
+            state["te_device"] = next((unit["device"] for unit in units
+                                       if unit["id"] == "te.model"), None)
+        elif pc is not None:
             try:
                 state["te_device"] = str(next(pc.patcher.model.parameters()).device)
             except Exception:

@@ -1,27 +1,33 @@
-"""sdcpp GGUF 生态模式：recipe/kind、flash 门槛（fake，不读权重文件）。
-
-覆盖（对应 plan 01/05/06/07）：
-* te_manager VALID_KINDS 含 sdcpp；validate_config 校验；
-* default_kind 不变（sdcpp 必须显式指定，不自动推导）；
-* build_units factory 区分 te-sdcpp-v1/te-comfy-v1；
-* construct_cpu sdcpp 走 te_sdcpp 分支（当前架子报 TE_SDCPP_NOT_READY，不 fallback comfy）；
-* runtime.is_sdcpp_te / require_flash；
-* capabilities / operation_admission / job_admission 的 flash 门槛。
-"""
+"""sdcpp TE 的显式驻留、投影与原有门槛；仅用 CPU 和合成权重。"""
+import base64
+from contextlib import ExitStack
+from dataclasses import replace
+import io
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
+import weakref
+
+from PIL import Image
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from dit_svc import api_validation as AV  # noqa: E402
+from dit_svc import weights as W  # noqa: E402
+from dit_svc.artifacts import ArtifactStore  # noqa: E402
 from dit_svc.operations import OperationError  # noqa: E402
 from dit_svc.runtime import Runtime  # noqa: E402
 from dit_svc import te_sdcpp  # noqa: E402
 from dit_svc.te_manager import TeBackend, VALID_KINDS  # noqa: E402
+from dit_svc.te_sdcpp_residency import SdcppResidency  # noqa: E402
 
 
 def make_runtime(te_kind=None, attn="none", dit_state="vram"):
@@ -83,35 +89,16 @@ class SdcppKindTests(unittest.TestCase):
 
 
 class SdcppConstructTests(unittest.TestCase):
-    def test_sdcpp_construct_uses_sdcpp_branch(self):
-        import tempfile
-        import os
-        import torch
-        from safetensors.torch import save_file
-        from dit_svc import weights as W
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "te.safetensors")
-            proj = os.path.join(tmp, "proj.safetensors")
-            td = {"model.language_model.layers.%d.self_attn.q_proj.weight" % i:
-                  torch.zeros(32, 2560, dtype=torch.int8) for i in range(36)}
-            td["model.visual.patch_embed.weight"] = torch.zeros(8, 8)
-            save_file(td, path)
-            _synth_proj(proj)
-            runtime = Runtime(SimpleNamespace(attn="none"), None)
-            backend = TeBackend(runtime, runtime.weights.registry)
-            runtime.args = SimpleNamespace(
-                model_recipes={"te": {"kind": "sdcpp", "path": path,
-                                              "proj": proj}})
-            self.assertTrue(backend.prepare())
-            self.assertEqual(backend.config["kind"], "sdcpp")
-            factories = {u.factory for u in backend.catalog.units.values()}
-            self.assertIn("te-sdcpp-v1", factories)
-            # 头校验通过（arch 落盘），权重装载等 02b：报 NOT_READY，不 fallback comfy
-            with self.assertRaises(OperationError) as ctx:
-                backend.construct_cpu()
-            self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
-            self.assertEqual(backend.sdcpp_arch["hidden"], 2560)
-            self.assertEqual(backend.sdcpp_arch["tap"], 3)
+    def test_omitting_kind_keeps_comfy_projection_recipe(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "te.safetensors"
+            path.write_bytes(b"catalog fixture")
+            runtime = Runtime(SimpleNamespace(model_recipes={"te": {
+                "path": str(path), "proj": "celeb-mlp.safetensors",
+            }}), None)
+            self.assertTrue(runtime.weights.prepare()["te"])
+            self.assertEqual(runtime.weights.model_summary("te")["recipe"]["kind"], "4b")
+            self.assertEqual(runtime.te.catalog.units["te.model"].factory, "te-comfy-v1")
 
 
 class SdcppGateTests(unittest.TestCase):
@@ -164,233 +151,382 @@ class SdcppGateTests(unittest.TestCase):
             "infer.te_probe", {})
 
 
-def _synth_te_header(n_layers=36, hidden=2560):
-    tensors = {}
-    for i in range(n_layers):
-        tensors["model.language_model.layers.%d.self_attn.q_proj.weight" % i] = \
-            {"shape": [4096, hidden], "dtype": "I8"}
-    tensors["model.visual.patch_embed.weight"] = {"shape": [hidden, 3, 16, 16], "dtype": "F16"}
-    return {"metadata": {}, "tensors": tensors}
+def _write_full_width_projection(path, d_in=2560, d_out=5120, tap=3):
+    # A narrow residual MLP exercises the actual widths without a 50 MiB W.
+    w0 = torch.zeros(2, d_in, dtype=torch.float16)
+    w0[0, 0] = 1
+    w2 = torch.zeros(d_out, 2, dtype=torch.float16)
+    w2[-1, 0] = 2
+    save_file({
+        "mean_in": torch.zeros(d_in), "std_in": torch.ones(d_in),
+        "mean_out": torch.ones(d_out), "std_out": torch.full((d_out,), 0.5),
+        "sink_out": torch.full((d_out,), -2.0),
+        "mlp.0.weight": w0, "mlp.0.bias": torch.zeros(2, dtype=torch.float16),
+        "mlp.2.weight": w2, "mlp.2.bias": torch.zeros(d_out, dtype=torch.float16),
+    }, str(path), metadata={} if tap is None else {"tap": str(tap)})
 
 
 def _synth_proj(path, d_in=8, d_out=4, with_mlp=True):
-    import torch
-    from safetensors.torch import save_file
+    rng = torch.Generator().manual_seed(28)
     d = {
-        "W": torch.randn(d_in, d_out, dtype=torch.float32),
-        "mean_in": torch.randn(d_in, dtype=torch.float32),
-        "std_in": torch.rand(d_in, dtype=torch.float32) + 0.5,
-        "mean_out": torch.randn(d_out, dtype=torch.float32),
-        "std_out": torch.rand(d_out, dtype=torch.float32) + 0.5,
-        "sink_out": torch.randn(d_out, dtype=torch.float32),
+        "W": torch.randn(d_in, d_out, generator=rng),
+        "mean_in": torch.randn(d_in, generator=rng),
+        "std_in": torch.rand(d_in, generator=rng) + 0.5,
+        "mean_out": torch.randn(d_out, generator=rng),
+        "std_out": torch.rand(d_out, generator=rng) + 0.5,
+        "sink_out": torch.randn(d_out, generator=rng),
     }
     if with_mlp:
-        d["mlp.0.weight"] = torch.randn(16, d_in, dtype=torch.float16)
-        d["mlp.0.bias"] = torch.randn(16, dtype=torch.float16)
-        d["mlp.2.weight"] = torch.randn(d_out, 16, dtype=torch.float16)
-        d["mlp.2.bias"] = torch.randn(d_out, dtype=torch.float16)
+        d["mlp.0.weight"] = torch.randn(16, d_in, dtype=torch.float16, generator=rng)
+        d["mlp.0.bias"] = torch.randn(16, dtype=torch.float16, generator=rng)
+        d["mlp.2.weight"] = torch.randn(d_out, 16, dtype=torch.float16, generator=rng)
+        d["mlp.2.bias"] = torch.randn(d_out, dtype=torch.float16, generator=rng)
     save_file(d, path, metadata={"tap": "3"})
     return d
 
 
 class SdcppHeaderTests(unittest.TestCase):
-    def test_validate_te_arch_ok(self):
-        info = te_sdcpp.validate_te_arch(_synth_te_header(), tap=24)
-        self.assertEqual(info, {"hidden": 2560, "layers": 36, "tap": 24,
-                                "has_visual": True, "num_tensors": 37})
+    def test_recipe_rejects_incompatible_projection_header(self):
+        with TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj.safetensors"
+            for kwargs, code in (
+                ({"tap": None}, "INVALID_PROJECTION_CONFIG"),
+                ({"tap": 36}, "INCOMPATIBLE_PROJECTION"),
+                ({"d_in": 2048}, "INCOMPATIBLE_PROJECTION"),
+                ({"d_out": 1024}, "INCOMPATIBLE_PROJECTION"),
+            ):
+                with self.subTest(kwargs=kwargs):
+                    _write_full_width_projection(proj, **kwargs)
+                    with self.assertRaises(OperationError) as ctx:
+                        te_sdcpp.validate_recipe_files({"proj": str(proj)})
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertEqual(ctx.exception.http_status, 422)
 
-    def test_validate_te_arch_rejects_shape(self):
-        with self.assertRaises(OperationError) as ctx:
-            te_sdcpp.validate_te_arch(_synth_te_header(hidden=2048))
-        self.assertEqual(ctx.exception.code, "INCOMPATIBLE_TE")
-        with self.assertRaises(OperationError) as ctx:
-            te_sdcpp.validate_te_arch(_synth_te_header(), tap=36)
-        self.assertEqual(ctx.exception.code, "INCOMPATIBLE_PROJECTION")
-
-    def test_read_header_roundtrip(self):
-        import tempfile, os
-        with tempfile.TemporaryDirectory() as tmp:
-            p = os.path.join(tmp, "tiny.safetensors")
-            _synth_proj(p)
-            header = te_sdcpp.read_safetensors_header(p)
-            self.assertEqual(header["metadata"].get("tap"), "3")
-            self.assertIn("W", header["tensors"])
-
-    def test_load_celeb_projection_ok(self):
-        import tempfile, os
-        with tempfile.TemporaryDirectory() as tmp:
-            p = os.path.join(tmp, "celeb.safetensors")
-            _synth_proj(p)
-            out = te_sdcpp.load_celeb_projection(p)
-            self.assertEqual((out["d_in"], out["d_out"], out["tap"]), (8, 4, 3))
-            self.assertEqual(out["metadata"].get("tap"), "3")
-
-    def test_load_celeb_projection_missing_tap(self):
-        import tempfile, os
-        import torch
-        from safetensors.torch import save_file
-        with tempfile.TemporaryDirectory() as tmp:
-            p = os.path.join(tmp, "notap.safetensors")
-            save_file({"W": torch.zeros(8, 4)}, p)
-            with self.assertRaises(OperationError) as ctx:
-                te_sdcpp.load_celeb_projection(p)
-            self.assertEqual(ctx.exception.code, "INVALID_PROJECTION_CONFIG")
+    def test_projection_tap_and_dimensions_load_from_file(self):
+        with TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "celeb.safetensors")
+            _synth_proj(path)
+            projection = te_sdcpp.load_celeb_projection(path)
+            self.assertEqual((projection["d_in"], projection["d_out"], projection["tap"]),
+                             (8, 4, 3))
 
 
 class SdcppApplyTests(unittest.TestCase):
     def test_apply_w_only_matches_plugin_math(self):
-        import torch
-        import tempfile, os
-        with tempfile.TemporaryDirectory() as tmp:
-            p = os.path.join(tmp, "w.safetensors")
-            _synth_proj(p, with_mlp=False)
-            out = te_sdcpp.load_celeb_projection(p)
-            proj = out["proj"]
-            h = torch.randn(2, 5, 8)
+        with TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "w.safetensors")
+            ref = _synth_proj(path, with_mlp=False)
+            proj = te_sdcpp.load_celeb_projection(path)["proj"]
+            h = torch.linspace(-1, 1, 80).reshape(2, 5, 8)
             cond = te_sdcpp.apply_celeb_projection(h, proj)
-            xn = (h.float() - proj["mean_in"]) / proj["std_in"]
-            want = xn @ proj["W"]
-            want = want * proj["std_out"] + proj["mean_out"]
-            want[:, 0] = proj["sink_out"]
-            self.assertTrue(torch.allclose(cond, want, atol=1e-5))
-            self.assertEqual(list(cond.shape), [2, 5, 4])
-
-    def test_apply_mlp_without_module_is_not_ready(self):
-        import torch
-        import tempfile, os
-        with tempfile.TemporaryDirectory() as tmp:
-            p = os.path.join(tmp, "m.safetensors")
-            _synth_proj(p, with_mlp=True)
-            proj = te_sdcpp.load_celeb_projection(p)["proj"]
-            with self.assertRaises(OperationError) as ctx:
-                te_sdcpp.apply_celeb_projection(torch.randn(1, 3, 8), proj)
-            self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
+            xn = (h - ref["mean_in"]) / ref["std_in"]
+            want = (xn @ ref["W"]) * ref["std_out"] + ref["mean_out"]
+            want[:, 0] = ref["sink_out"]
+            torch.testing.assert_close(cond, want)
 
     def test_apply_with_mlp_residual(self):
-        import torch
         import torch.nn as nn
-        import tempfile, os
-        with tempfile.TemporaryDirectory() as tmp:
-            p = os.path.join(tmp, "m2.safetensors")
-            ref = _synth_proj(p, with_mlp=True)
-            proj = te_sdcpp.load_celeb_projection(p)["proj"]
-            mlp = nn.Sequential(nn.Linear(8, 16), nn.Linear(16, 4))
-            with torch.no_grad():
-                mlp[0].weight.copy_(ref["mlp.0.weight"].float())
-                mlp[0].bias.copy_(ref["mlp.0.bias"].float())
-                mlp[1].weight.copy_(ref["mlp.2.weight"].float())
-                mlp[1].bias.copy_(ref["mlp.2.bias"].float())
-            mlp = mlp.half()
-            h = torch.randn(1, 3, 8)
+        with TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "m2.safetensors")
+            ref = _synth_proj(path)
+            proj = te_sdcpp.load_celeb_projection(path)["proj"]
+            mlp = te_sdcpp.build_celeb_residual(proj, "cpu")
+            h = torch.linspace(-1, 1, 24).reshape(1, 3, 8)
             cond = te_sdcpp.apply_celeb_projection(h, proj, mlp)
-            self.assertEqual(list(cond.shape), [1, 3, 4])
-            self.assertTrue(torch.isfinite(cond).all())
-            # sink 替换了第 0 token
-            self.assertTrue(torch.allclose(
-                cond[:, 0], proj["sink_out"].expand(1, 4), atol=1e-5))
+            xn = (h - ref["mean_in"]) / ref["std_in"]
+            first = nn.functional.linear(xn.half(), ref["mlp.0.weight"], ref["mlp.0.bias"])
+            residual = nn.functional.linear(nn.functional.gelu(first),
+                                            ref["mlp.2.weight"], ref["mlp.2.bias"])
+            want = ((xn @ ref["W"]) + residual.float()) * ref["std_out"] + ref["mean_out"]
+            want[:, 0] = ref["sink_out"]
+            torch.testing.assert_close(cond, want)
 
 
-def make_sdcpp_backend(tmp=None):
-    """配好 sdcpp recipe 的 backend（tiny 文件，真 header 结构）。"""
-    import os
-    import tempfile
-    import torch
-    from safetensors.torch import save_file
-    if tmp is None:
-        tmp = tempfile.mkdtemp()
-    path = os.path.join(tmp, "te.safetensors")
-    proj = os.path.join(tmp, "proj.safetensors")
-    if not os.path.isfile(path):
-        td = {"model.language_model.layers.%d.self_attn.q_proj.weight" % i:
-              torch.zeros(32, 2560, dtype=torch.int8) for i in range(36)}
-        td["model.visual.patch_embed.weight"] = torch.zeros(8, 8)
-        save_file(td, path)
-    if not os.path.isfile(proj):
-        _synth_proj(proj)
-    runtime = Runtime(SimpleNamespace(attn="none"), None)
-    backend = TeBackend(runtime, runtime.weights.registry)
-    runtime.args = SimpleNamespace(
-        model_recipes={"te": {"kind": "sdcpp", "path": path, "proj": proj}})
-    assert backend.prepare()
-    return backend
+class FakeSdcppSession:
+    CUDA_BYTES = 1234567
+
+    def __init__(self, config, tap, trace):
+        self.trace = trace
+        self.resident = False
+        self.allocation_id = 0
+        trace.calls.append(("open", config["options"]["sdcpp_library"], tap))
+        trace.session = weakref.ref(self)
+
+    def set_cuda(self, resident):
+        self.trace.calls.append(("set_cuda", resident))
+        if resident and self.trace.move_oom:
+            raise OperationError("CUDA_OOM", "native allocation OOM", 409, True)
+        if resident and not self.resident:
+            self.allocation_id += 1
+        self.resident = resident
+
+    def inspect(self):
+        return (self.CUDA_BYTES, self.allocation_id) if self.resident else (0, 0)
+
+    def encode(self, prompt, refs):
+        if not self.resident:
+            raise AssertionError("encode reached native TE before ram2vram")
+        self.trace.calls.append(("encode", prompt))
+        self.trace.refs = refs
+        if self.trace.encode_oom:
+            raise OperationError("CUDA_OOM", "native workspace OOM", 409, True)
+        if self.trace.replace_allocation:
+            self.allocation_id += 1
+        hidden = torch.zeros(1, 3, 2560)
+        hidden[0, 1:, 0] = torch.tensor([2.0, -1.0])
+        return hidden, torch.tensor([[1, 2, 1]], dtype=torch.int32), 0.125
+
+    def close(self):
+        if self.resident:
+            raise AssertionError("purge closed a CUDA-resident TE")
+        self.trace.calls.append(("close",))
 
 
 class SdcppStateTests(unittest.TestCase):
-    def test_is_sdcpp(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            self.assertTrue(be.is_sdcpp())
-            self.assertTrue(be.require_sdcpp_binary.__self__ is be)
+    UNITS = {"te.model", "te.proj"}
 
-    def test_require_binary_missing(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            with self.assertRaises(OperationError) as ctx:
-                be.require_sdcpp_binary()
-            self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
+    def setUp(self):
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        self._enter_context = contexts.enter_context
+        tmp = Path(self._enter_context(TemporaryDirectory()))
+        model, proj = tmp / "te.safetensors", tmp / "proj.safetensors"
+        # The native session owns model-header validation; nothing here reads a GGUF.
+        model.write_bytes(b"native catalog fixture")
+        _write_full_width_projection(proj)
+        self.library = str(tmp / "missing-sdcpp-te-runtime.dll")
+        self.runtime = Runtime(SimpleNamespace(attn="none", model_recipes={"te": {
+            "kind": "sdcpp", "path": str(model), "proj": str(proj),
+            "options": {"sdcpp_library": self.library},
+        }}), None)
+        self.runtime.env_ready = True
+        self.runtime.artifacts = ArtifactStore(tmp, disk_reserve_bytes=0)
+        self.trace = SimpleNamespace(calls=[], move_oom=False, encode_oom=False,
+                                     replace_allocation=False)
+        self.projection_loads = []
+        self.assertTrue(self.runtime.weights.prepare()["te"])
 
-    def test_require_binary_present(self):
-        import tempfile, os
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            fake_bin = os.path.join(tmp, "sdcpp-te")
-            open(fake_bin, "wb").write(b"x")
-            be.config["options"] = {"sdcpp_bin": fake_bin}
-            self.assertEqual(be.require_sdcpp_binary(), fake_bin)
+    def use_fake_native(self):
+        def open_fake(config, tap):
+            return FakeSdcppSession(config, tap, self.trace)
 
-    def test_inventory_absent_is_empty(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            inv = be.inventory()
-            self.assertEqual(inv["units"], {})
-            self.assertEqual(inv["uninspectable"], [])
+        unrestricted_import = __import__
 
-    def test_inventory_ram_reports_cpu(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            be.sdcpp_state = {"te.model": "ram", "te.proj": "ram"}
-            inv = be.inventory()
-            self.assertEqual(inv["units"]["te.model"]["device"], "cpu")
-            self.assertGreater(inv["units"]["te.model"]["cpu"], 0)
-            self.assertEqual(inv["units"]["te.model"]["cuda"], 0)
+        def no_comfy(name, *args, **kwargs):
+            if name.partition(".")[0] in {"comfy", "clipproj", "comfyui_gguf"}:
+                raise AssertionError(f"sdcpp TE imported {name}")
+            return unrestricted_import(name, *args, **kwargs)
 
-    def test_move_needs_binary(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            with self.assertRaises(OperationError) as ctx:
-                be.move_to("cuda:0")
-            self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
+        self._enter_context(patch.object(te_sdcpp, "SdcppSession", new=open_fake))
+        self._enter_context(patch("builtins.__import__", new=no_comfy))
+        prepare = te_sdcpp.prepare_celeb_projection
 
-    def test_release_clears_state(self):
-        import tempfile
-        import torch
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            be.sdcpp_state = {"te.model": "ram", "te.proj": "ram"}
-            be.sdcpp_proj = {"dummy": torch.zeros(1)}
-            refs = be.release()
-            self.assertEqual(refs, [])
-            self.assertEqual(be.sdcpp_state["te.model"], "absent")
-            self.assertIsNone(be.sdcpp_proj)
+        def prepare_cpu(path, tap, device):
+            self.projection_loads.append((tap, str(device)))
+            return prepare(path, tap, "cpu")
 
-    def test_drop_caches_noop(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            be.drop_caches()  # 不抛
+        def projection_inventory(projection):
+            inv = W.storage_inventory(projection)
+            return replace(inv, total_cpu=0, total_cuda=inv.total_cpu)
 
-    def test_encode_guards_binary(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            be = make_sdcpp_backend(tmp)
-            with self.assertRaises(OperationError) as ctx:
-                be._encode_tokens_impl("hi", [], "ref2va")
-            self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
+        self._enter_context(patch.object(te_sdcpp, "prepare_celeb_projection", new=prepare_cpu))
+        self._enter_context(patch.object(SdcppResidency, "_projection_inventory",
+                                         new=staticmethod(projection_inventory)))
+
+    def action(self, name, request=None):
+        return self.runtime.run_weights_action("te", name, request or {"mode": "all"})
+
+    def assert_group_state(self, expected):
+        summary = self.runtime.weights_snapshot()["models"]["te"]
+        self.assertEqual(summary["state"], expected)
+        self.assertEqual({unit["id"]: unit["state"] for unit in summary["units"]},
+                         dict.fromkeys(self.UNITS, expected))
+        return summary
+
+    def encode_request(self):
+        image = Image.new("RGB", (64, 32), (17, 133, 241))
+        image.paste((210, 20, 80), (32, 0, 64, 32))
+        data = io.BytesIO()
+        image.save(data, format="PNG")
+        return AV.validate_encode_request({
+            "prompt": "枫叶 by the river", "mode": "ref2va",
+            "width": 256, "height": 256, "ref_image_size": "match",
+            "image_b64s": [base64.b64encode(data.getvalue()).decode("ascii")],
+        })
+
+    def test_whole_group_lifecycle_keeps_native_bytes_and_encode_digest(self):
+        self.use_fake_native()
+        self.assert_group_state("absent")
+        with self.assertRaises(W.TransitionError) as ctx:
+            self.action("ram2vram")
+        self.assertEqual(set(ctx.exception.details["not_ready"]), self.UNITS)
+        request = self.encode_request()
+        with self.assertRaises(OperationError) as ctx:
+            self.runtime.run_infer_encode(request)
+        self.assertEqual(ctx.exception.code, "MISSING_UNITS")
+        self.assertEqual(set(ctx.exception.details["missing"]), self.UNITS)
+        self.assertEqual(self.trace.calls, [])
+
+        # A RAM catalog must not load projection weights or allocate native CUDA storage.
+        catalog = self.action("disk2ram")
+        self.assertEqual(set(catalog["completed"]), self.UNITS)
+        ram = self.assert_group_state("ram")
+        self.assertEqual((ram["bytes_cpu"], ram["bytes_cuda"]), (0, 0))
+        self.assertEqual(self.runtime.te.catalog.units["te.model"].factory, "te-sdcpp-v1")
+        self.assertEqual(self.trace.calls, [("open", self.library, 3)])
+        self.assertEqual(self.projection_loads, [])
+        with self.assertRaises(OperationError) as ctx:
+            self.runtime.run_infer_encode(request)
+        self.assertEqual(ctx.exception.code, "MISSING_UNITS")
+        self.assertEqual(ctx.exception.http_status, 409)
+        self.assertEqual(self.trace.calls, [("open", self.library, 3)])
+        self.assertFalse(self.runtime.capabilities()["encode"]["ready"])
+
+        moved = self.action("ram2vram")
+        vram = self.assert_group_state("vram")
+        self.assertTrue(self.runtime.capabilities()["encode"]["ready"])
+        te_model = next(unit for unit in vram["units"] if unit["id"] == "te.model")
+        self.assertEqual(te_model["resident_bytes_cuda"], FakeSdcppSession.CUDA_BYTES)
+        self.assertNotEqual(te_model["resident_bytes_cuda"], te_model["expected_bytes"])
+        self.assertGreater(vram["bytes_cuda"], FakeSdcppSession.CUDA_BYTES)
+        self.assertEqual(moved["audit"]["cuda_bytes"], vram["bytes_cuda"])
+
+        self.runtime.operation_admission("infer.encode", request)
+        first = self.runtime.run_infer_encode(request)
+        second = self.runtime.run_infer_encode(request)
+        self.assertTrue(first["stats"]["residence"]["unchanged"])
+        self.assertEqual(first["stats"]["residence"]["storage_sha256"],
+                         second["stats"]["residence"]["storage_sha256"])
+        self.assertTrue(moved["audit"]["storage_digest"])
+        self.assertEqual(moved["audit"]["storage_digest"], first["audit"]["storage_digest"])
+        self.assertEqual(first["audit"]["storage_digest"], second["audit"]["storage_digest"])
+        self.assertEqual(second["audit"]["cuda_bytes"], vram["bytes_cuda"])
+        self.assertEqual(self.projection_loads, [(3, "cuda:0")])
+        self.assertEqual(self.trace.calls, [("open", self.library, 3), ("set_cuda", True),
+                                           ("encode", request["prompt"]),
+                                           ("encode", request["prompt"])])
+        image, = self.trace.refs
+        self.assertEqual(tuple(image["data"].shape), (1, 32, 64, 3))
+        torch.testing.assert_close(image["data"][0, 0, 0],
+                                   torch.tensor([17, 133, 241]) / 255)
+        torch.testing.assert_close(image["data"][0, 0, -1],
+                                   torch.tensor([210, 20, 80]) / 255)
+
+        artifact = first["artifact"]
+        self.assertEqual(artifact["format"], "h3.cond.v1")
+        self.assertEqual(first["stats"]["cond_shape"], [1, 3, 5120])
+        with safe_open(self.runtime.artifacts.resolve(artifact["filename"]),
+                       framework="pt", device="cpu") as encoded:
+            self.assertEqual(set(encoded.keys()), {"cond", "minimax_token_tags"})
+            self.assertEqual(encoded.metadata()["te_kind"], "sdcpp")
+            torch.testing.assert_close(encoded.get_tensor("minimax_token_tags"),
+                                       torch.tensor([1, 2, 1], dtype=torch.int64))
+            cond = encoded.get_tensor("cond")
+            self.assertEqual(tuple(cond.shape), (1, 3, 5120))
+            torch.testing.assert_close(cond[0, 0], torch.full((5120,), -2.0))
+            torch.testing.assert_close(cond[0, 1:, :-1], torch.ones(2, 5119))
+            activation = torch.nn.functional.gelu(torch.tensor([2.0, -1.0], dtype=torch.float16))
+            torch.testing.assert_close(cond[0, 1:, -1], 1.0 + activation.float())
+
+        with self.assertRaises(W.TransitionError) as ctx:
+            self.action("purgefromram")
+        self.assertEqual(set(ctx.exception.details["cuda_hold"]), self.UNITS)
+        self.assert_group_state("vram")
+
+        offload = self.action("vram2ram")
+        self.assertEqual(set(offload["completed"]), self.UNITS)
+        self.assertEqual(offload["audit"]["cuda_bytes"], 0)
+        ram = self.assert_group_state("ram")
+        self.assertEqual((ram["bytes_cpu"], ram["bytes_cuda"]), (0, 0))
+        with self.assertRaises(OperationError) as ctx:
+            self.runtime.run_infer_encode(request)
+        self.assertEqual(ctx.exception.code, "MISSING_UNITS")
+        self.assertEqual(self.trace.calls[-1], ("set_cuda", False))
+
+        purge = self.action("purgefromram")
+        self.assertEqual(set(purge["completed"]), self.UNITS)
+        self.assertEqual(purge["proof"]["weakrefs_alive"], [])
+        self.assert_group_state("absent")
+        self.assertEqual(self.trace.calls[-1], ("close",))
+        self.assertIsNone(self.trace.session())
+
+    def test_partial_selection_never_touches_either_unit(self):
+        self.use_fake_native()
+        for action in ("disk2ram", "ram2vram", "vram2ram", "purgefromram"):
+            for unit in self.UNITS:
+                with self.subTest(action=action, unit=unit):
+                    with self.assertRaises(OperationError) as ctx:
+                        self.action(action, {"mode": "units", "units": [unit]})
+                    self.assertEqual(ctx.exception.code, "SHARED_UNIT_REQUIRED")
+                    self.assertEqual(ctx.exception.http_status, 409)
+                    self.assertEqual(set(ctx.exception.details["missing"]), self.UNITS - {unit})
+        self.assertEqual(self.trace.calls, [])
+        self.assert_group_state("absent")
+
+    def test_missing_runtime_library_is_reported_by_disk2ram(self):
+        with self.assertRaises(OperationError) as ctx:
+            self.action("disk2ram")
+        self.assertEqual(ctx.exception.code, "TE_SDCPP_NOT_READY")
+        self.assertEqual(ctx.exception.http_status, 503)
+        self.assertEqual(ctx.exception.details["library"], self.library)
+        summary = self.runtime.weights_snapshot()["models"]["te"]
+        self.assertNotIn(summary["state"], ("ram", "vram"))
+        self.assertEqual(summary["bytes_cuda"], 0)
+
+    def test_purge_rejects_a_live_session_reference(self):
+        self.use_fake_native()
+        self.action("disk2ram")
+        retained = self.trace.session()
+        with self.assertRaises(OperationError) as ctx:
+            self.action("purgefromram")
+        self.assertEqual(ctx.exception.code, "PURGE_INCOMPLETE")
+        self.assertTrue(ctx.exception.details["proof"]["weakrefs_alive"])
+        self.assertIs(self.trace.session(), retained)
+        self.assertEqual(self.trace.calls[-1], ("close",))
+        self.assert_group_state("error")
+
+    def test_native_move_oom_keeps_both_units_in_ram_until_explicit_retry(self):
+        self.use_fake_native()
+        self.action("disk2ram")
+        self.trace.move_oom = True
+        with self.assertRaises(OperationError) as ctx:
+            self.action("ram2vram")
+        self.assertEqual((ctx.exception.code, ctx.exception.http_status), ("CUDA_OOM", 409))
+        self.assertTrue(ctx.exception.retryable)
+        self.assertEqual(ctx.exception.details["actual"]["state"], "ram")
+        self.assertEqual(self.assert_group_state("ram")["bytes_cuda"], 0)
+        self.assertEqual(self.trace.calls, [("open", self.library, 3), ("set_cuda", True)])
+
+        self.trace.move_oom = False
+        self.action("ram2vram")
+        self.assert_group_state("vram")
+        self.assertEqual(self.trace.calls[1:], [("set_cuda", True), ("set_cuda", True)])
+
+    def test_native_encode_oom_does_not_retry_evict_or_publish(self):
+        self.use_fake_native()
+        self.action("disk2ram")
+        moved = self.action("ram2vram")
+        self.trace.encode_oom = True
+        request = self.encode_request()
+        with self.assertRaises(OperationError) as ctx:
+            self.runtime.run_infer_encode(request)
+        self.assertEqual(ctx.exception.code, "CUDA_OOM")
+        self.assertEqual(ctx.exception.http_status, 409)
+        self.assertTrue(ctx.exception.retryable)
+        self.assertEqual(self.assert_group_state("vram")["bytes_cuda"], moved["audit"]["cuda_bytes"])
+        self.assertEqual(self.trace.calls[1:], [("set_cuda", True), ("encode", request["prompt"])])
+        self.assertEqual(self.runtime.artifacts.list(), [])
+
+    def test_same_size_allocation_replacement_is_detected_before_publish(self):
+        self.use_fake_native()
+        self.action("disk2ram")
+        self.action("ram2vram")
+        self.trace.replace_allocation = True
+        with self.assertRaises(OperationError) as ctx:
+            self.runtime.run_infer_encode(self.encode_request())
+        self.assertEqual(ctx.exception.code, "WEIGHT_MUTATED")
+        self.assertFalse(self.runtime.device_healthy)
+        self.assertEqual(self.runtime.artifacts.list(), [])
 
 
 def main():

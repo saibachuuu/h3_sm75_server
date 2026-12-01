@@ -14,20 +14,26 @@ python h3_dit_server.py --te-4b D:\qwen3vl_4b_minimax_h3_int8_convrot.safetensor
 python h3_dit_server.py --te-gguf D:\qwen3vl_32b_minimax_h3_q2_k.gguf
 ```
 
-sdcpp GGUF 生态模式（defaults recipe，TE 走 sdcpp 不走 comfy）：
+sdcpp 模式用 defaults recipe 选择 TE。CMake 构建时启用
+`SD_CUDA=ON`、`SD_BUILD_EXAMPLES=ON` 和 `SD_BUILD_TE_RUNTIME=ON`，构建目标
+`sdcpp-te-runtime`；在 Windows 上将产出的 `sdcpp-te-runtime.dll` 填入 recipe：
+Windows 运行时需要与该库兼容的 CUDA 版 PyTorch，用其随附的 CUDA 依赖。
 
 ```json
 {"models": {"te": {
   "path": "D:\\qwen3vl_4b_convrot.safetensors",
   "kind": "sdcpp",
   "proj": "D:\\mmh3-4b-ClipProj-celeb-mlp.safetensors",
-  "options": {"tap": 24, "vision": true}
+  "options": {"sdcpp_library": "D:\\sdcpp-te-runtime.dll"}
 }}}
 ```
 
-sdcpp 模式要求 proj 必填（celeb-mlp 投影文件），path 接受 `.gguf` 或
-`.safetensors`（convrot）。此模式下 dit 推理必须先手动安装 flash
-（`POST /api/attention/install {"mode":"flash"}`），见 `attn_api.md`。
+sdcpp 模式要求投影文件 `proj`；tap 取自投影 metadata。TE 权重可以是
+`.safetensors`（convrot）或 `.gguf`；如果视觉权重独立，用 `mmproj` 指定。
+`disk2ram` 只登记并校验权重目录；`ram2vram` 才实际加载并常驻显存。
+`vram2ram` 释放 CUDA 权重、保留目录，`purgefromram` 再释放目录。不自动搬运。
+TE 编码和探针不需要装 flash；DiT 推理仍须先手动
+`POST /api/attention/install {"mode":"flash"}`，见 `attn_api.md`。
 
 加载成功后 `/api/status` 的 `ready` 为 `true`。
 
