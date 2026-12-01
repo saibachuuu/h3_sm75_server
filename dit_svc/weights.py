@@ -60,6 +60,7 @@ class SelectorError(WeightsError):
 
 class TransitionError(WeightsError):
     code = "ILLEGAL_TRANSITION"
+    http_status = 409
 
 
 class BudgetError(WeightsError):

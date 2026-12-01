@@ -431,6 +431,8 @@ class SdcppStateTests(unittest.TestCase):
         with self.assertRaises(W.TransitionError) as ctx:
             self.action("purgefromram")
         self.assertEqual(set(ctx.exception.details["cuda_hold"]), self.UNITS)
+        error = OperationError.from_exception(ctx.exception)
+        self.assertEqual((error.code, error.http_status), ("ILLEGAL_TRANSITION", 409))
         self.assert_group_state("vram")
 
         offload = self.action("vram2ram")
